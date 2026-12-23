@@ -1,0 +1,272 @@
+diff --git a/library/include/event_gp/se2_frontend.h b/library/include/event_gp/se2_frontend.h
+index fd242cd..b9d748e 100644
+--- a/library/include/event_gp/se2_frontend.h
++++ b/library/include/event_gp/se2_frontend.h
+@@ -558,4 +558,3 @@ namespace celib
+             {
+-                VecX temp = X1.col(r) - X2.col(c);
+-                K(r,c) = temp.squaredNorm();
++                K(r,c) = (X1.col(r) - X2.col(c)).squaredNorm();
+             }
+@@ -576,4 +575,3 @@ namespace celib
+             {
+-                VecX temp = X.col(c) - X.col(r);
+-                K(r,c) = temp.squaredNorm();
++                K(r,c) = (X.col(c) - X.col(r)).squaredNorm();
+                 if(r!=c) K(c,r) = K(r,c);
+diff --git a/library/src/event_gp/cost_functions.cpp b/library/src/event_gp/cost_functions.cpp
+index e3b6858..cef12f9 100644
+--- a/library/src/event_gp/cost_functions.cpp
++++ b/library/src/event_gp/cost_functions.cpp
+@@ -11,2 +11,5 @@
+ #include "event_gp/se2_frontend.h"
++#include <algorithm>
++#include <immintrin.h>
++#include <numeric>
+ 
+@@ -153,34 +156,64 @@ namespace celib
+ 
+-        VecX Y(xy.cols());
+-        Y.setOnes();
+-
+-        MatX& X = xy;
+-
++        // Sort the events by x: with the kernel zero to double precision beyond "reach" (exp(-42) < 1e-18), the
++        // covariance matrix is a band matrix and its Cholesky factor has the same band
++        const int nb = xy.cols();
++        std::vector<int> order(nb);
++        std::iota(order.begin(), order.end(), 0);
++        std::sort(order.begin(), order.end(), [&xy](int i, int j){return xy(0,i) < xy(0,j);});
++        Eigen::Array<double, Eigen::Dynamic, 1> px(nb), py(nb);
++        for(int i = 0; i < nb; ++i)
++        {
++            px(i) = xy(0,order[i]);
++            py(i) = xy(1,order[i]);
++        }
++        const double reach = std::sqrt(84.0*xy_hyper_.l2);
+ 
++        // Covariance matrix: column c holds the rows c to last[c]-1
++        MatX K = MatX::Zero(nb, nb);
++        std::vector<int> last(nb);
++        for(int c = 0, end = 0; c < nb; ++c)
++        {
++            while(end < nb && px(end) - px(c) <= reach) ++end;
++            last[c] = end;
++            const int n = end - c;
++            const Eigen::Array<double, Eigen::Dynamic, 1> exponent = ((px.segment(c,n) - px(c)).square() + (py.segment(c,n) - py(c)).square()) * (-0.5/xy_hyper_.l2);
++            K.col(c).segment(c, n).array() = xy_hyper_.sf2 * (exponent > -84.0).select(exponent.max(-84.0).exp(), 0.0);
++        }
+ 
+-        // Compute the covariance matrix
+-        MatX K;
+-        std::vector<std::vector<Row4, Eigen::aligned_allocator<Row4> > > jacobian_K_storage;
+-        if(jacobians != NULL)
++        // Blocked Cholesky decomposition inside the band, then alpha = (K + 0.001 I)^-1 * ones
++        const unsigned int float_mode = _mm_getcsr();
++        _mm_setcsr(float_mode | 0x8040); // denormal numbers (far below the rounding errors) as zero until the solution is found
++        MatX L = K;
++        L.diagonal().array() += 0.001;
++        VecX alpha = VecX::Ones(nb);
++        const int block = 48;
++        for(int j = 0; j < nb; j += block)
+         {
+-            jacobian_K_storage = std::vector<std::vector<Row4, Eigen::aligned_allocator<Row4> > >(xy.cols(), std::vector<Row4, Eigen::aligned_allocator<Row4> >(xy.cols()));
+-            #pragma omp parallel for
+-            for(int r = 0; r < xy.cols(); ++r)
++            const int n = std::min(block, nb - j);
++            const int m = last[j+n-1] - (j+n);
++            Eigen::LLT<MatX> llt(L.block(j,j,n,n));
++            if(llt.info() != Eigen::Success)
+             {
+-                for(int c = r; c < xy.cols(); ++c)
+-                {
+-                    jacobian_K_storage[r][c] = seKernelJacobians(xy.col(r), xy.col(c), xy_hyper_.l2, xy_hyper_.sf2);
+-                    jacobian_K_storage[c][r].segment<2>(0) = jacobian_K_storage[r][c].segment<2>(2);
+-                    jacobian_K_storage[c][r].segment<2>(2) = jacobian_K_storage[r][c].segment<2>(0);
+-                }
++                _mm_setcsr(float_mode);
++                return false;
++            }
++            L.block(j,j,n,n) = llt.matrixL();
++            L.block(j,j,n,n).triangularView<Eigen::Lower>().solveInPlace(alpha.segment(j,n));
++            if(m > 0)
++            {
++                auto panel = L.block(j+n,j,m,n);
++                L.block(j,j,n,n).triangularView<Eigen::Lower>().transpose().solveInPlace<Eigen::OnTheRight>(panel);
++                L.block(j+n,j+n,m,m).selfadjointView<Eigen::Lower>().rankUpdate(panel, -1.0);
++                alpha.segment(j+n,m).noalias() -= panel*alpha.segment(j,n);
+             }
+-
+-            K = seKernelCov(X, xy_hyper_.l2, xy_hyper_.sf2) + 0.001*MatX::Identity(X.cols(), X.cols());
+         }
+-        else
++        for(int j = ((nb-1)/block)*block; j >= 0; j -= block)
+         {
+-            K = seKernelCov(X, xy_hyper_.l2, xy_hyper_.sf2) + 0.001*MatX::Identity(X.cols(), X.cols());
++            const int n = std::min(block, nb - j);
++            const int m = last[j+n-1] - (j+n);
++            if(m > 0) alpha.segment(j,n).noalias() -= L.block(j+n,j,m,n).transpose()*alpha.segment(j+n,m);
++            L.block(j,j,n,n).triangularView<Eigen::Lower>().transpose().solveInPlace(alpha.segment(j,n));
+         }
+ 
+-        VecX alpha = solveKinvY(K,Y);
++        _mm_setcsr(float_mode);
+ 
+@@ -192,4 +225,19 @@ namespace celib
+         {
++            // Cost = 1' K^-1 1, so d_cost = -alpha' dK alpha = -sum_i grad_i . d_xy_i with
++            // grad_i = 2 alpha_i sum_c alpha_c k(x_i, x_c) (x_c - x_i) / l2 : one pass for all the parameters
++            Eigen::Array<double, Eigen::Dynamic, 1> gx = Eigen::Array<double, Eigen::Dynamic, 1>::Zero(nb), gy = gx;
++            for(int c = 0; c < nb; ++c)
++            {
++                const int n = last[c] - c;
++                const Eigen::Array<double, Eigen::Dynamic, 1> w = K.col(c).segment(c,n).array()*alpha.segment(c,n).array()*(2.0*alpha(c)/xy_hyper_.l2);
++                const Eigen::Array<double, Eigen::Dynamic, 1> wx = w*(px.segment(c,n) - px(c)), wy = w*(py.segment(c,n) - py(c));
++                gx(c) += wx.sum();
++                gy(c) += wy.sum();
++                gx.segment(c,n) -= wx;
++                gy.segment(c,n) -= wy;
++            }
++            Mat2X grad(2, nb);
++            for(int i = 0; i < nb; ++i) grad.col(order[i]) << gx(i), gy(i);
++
+             // Loop through all the parameter blocks
+-            #pragma omp parallel for
+             for(int b = 0; b < state_to_event_.size(); ++b)
+@@ -199,52 +247,6 @@ namespace celib
+                     Eigen::Map<RowX> j_r(&jacobians[b][0], 1, state_size_.at(b));
+-
+-                    // Loop through all the components of the parameter block
+-                    for(int j = 0; j < state_size_.at(b); ++j)
++                    j_r.setZero();
++                    for(const int i: state_to_event_.at(b))
+                     {
+-                        MatX d_K_d_theta_j(xy.cols(), xy.cols());
+-                        std::vector<std::vector<bool> > filled(xy.cols(),std::vector<bool>(xy.cols(), false));
+-                        d_K_d_theta_j.setZero();
+-
+-                        // Loop through all the events
+-                        for(int i = 0; i < state_to_event_.at(b).size(); ++i)
+-                        {
+-                            int r = state_to_event_.at(b).at(i);
+-
+-                            for(int c = 0; c < xy.cols(); ++c)
+-                            {
+-                                if(!filled[r][c])
+-                                {
+-                                    Vec4 d_xr_xc_d_theta_j;
+-                                    if(jacobian_xy_storage[r][b].cols()!=0)
+-                                    {
+-                                        d_xr_xc_d_theta_j.segment<2>(0) = jacobian_xy_storage[r][b].col(j);
+-                                    }
+-                                    else
+-                                    {
+-                                        d_xr_xc_d_theta_j.segment<2>(0) = Vec2::Zero();
+-                                    }
+-
+-                                    if(jacobian_xy_storage[c][b].cols()!=0)
+-                                    {
+-                                        d_xr_xc_d_theta_j.segment<2>(2) = jacobian_xy_storage[c][b].col(j);
+-                                    }
+-                                    else
+-                                    {
+-                                        d_xr_xc_d_theta_j.segment<2>(2) = Vec2::Zero();
+-                                    }
+-                                    double temp = jacobian_K_storage[r][c] * d_xr_xc_d_theta_j;
+-
+-                                    d_K_d_theta_j(r,c) = temp;
+-                                    d_K_d_theta_j(c,r) = temp;
+-                                    filled[r][c] = true;
+-                                    filled[c][r] = true;
+-                                }
+-                            }
+-
+-
+-
+-
+-                        }
+-                        j_r(j) = -alpha.segment(0,xy.cols()).transpose()*d_K_d_theta_j*alpha.segment(0,xy.cols());
+-
++                        if(jacobian_xy_storage[i][b].cols() != 0) j_r -= grad.col(i).transpose() * jacobian_xy_storage[i][b];
+                     }
+@@ -254,4 +256,2 @@ namespace celib
+ 
+-
+-
+         return true;
+@@ -277,2 +277,33 @@ namespace celib
+ 
++    // Occupancy k(ev, xy)*alpha and its gradient with respect to ev. The exponentials are only computed where they are not
++    // negligible (relative weight above exp(-50)) with respect to the closest template point.
++    static void inferOccupancy(const Vec2& ev, const Mat2X& xy, const VecX& alpha, const HyperParam& hyper, double& value, Vec2& gradient)
++    {
++        const int nb = xy.cols();
++        const double* data = xy.data();
++        const double ex = ev(0), ey = ev(1), factor = -0.5/hyper.l2;
++        VecX exponent(nb);
++        double* e = exponent.data();
++        for(int i = 0; i < nb; ++i)
++        {
++            const double dx = data[2*i] - ex, dy = data[2*i+1] - ey;
++            e[i] = factor*(dx*dx + dy*dy);
++        }
++        const double largest = nb > 0 ? exponent.maxCoeff() : 0.0;
++        // Far from the whole template the original vectorised exponential (clamped near exp(-709)) is kept
++        const bool far = largest < -650.0;
++        if(far) exponent = exponent.array().exp().matrix();
++        value = 0.0;
++        gradient.setZero();
++        for(int i = 0; i < nb; ++i)
++        {
++            if(!far && e[i] < largest - 50.0) continue;
++            const double k = (far ? e[i] : std::exp(e[i]))*hyper.sf2*alpha(i);
++            value += k;
++            gradient(0) += k*(data[2*i] - ex)/hyper.l2;
++            gradient(1) += k*(data[2*i+1] - ey)/hyper.l2;
++        }
++    }
++
++
+     CostFunctionDiscreteInvHomographyFrontEnd::CostFunctionDiscreteInvHomographyFrontEnd(
+@@ -317,5 +348,5 @@ namespace celib
+ 
+-        MatX ks = seKernelND(ev, *template_, xy_hyper_.l2, xy_hyper_.sf2);
+-
+-        double inferrence = (ks*(*alpha_))(0,0);
++        double inferrence;
++        Vec2 d_inf_d_ev;
++        inferOccupancy(ev, *template_, *alpha_, xy_hyper_, inferrence, d_inf_d_ev);
+ 
+@@ -326,3 +357,3 @@ namespace celib
+         {
+-            Vec2 d_res_d_ev = (ksJacobian(ks.row(0), ev, *template_, xy_hyper_.l2) * (*alpha_)) / (-inferrence);
++            Vec2 d_res_d_ev = d_inf_d_ev / (-inferrence);
+ 
+@@ -399,5 +430,5 @@ namespace celib
+ 
+-        MatX ks = seKernelND(ev, *template_, xy_hyper_.l2, xy_hyper_.sf2);
+-
+-        double inferrence = (ks*(*alpha_))(0,0);
++        double inferrence;
++        Vec2 d_inf_d_ev;
++        inferOccupancy(ev, *template_, *alpha_, xy_hyper_, inferrence, d_inf_d_ev);
+ 
+@@ -409,3 +440,3 @@ namespace celib
+         {
+-            Vec2 d_res_d_ev = (ksJacobian(ks.row(0), ev, *template_, xy_hyper_.l2) * (*alpha_)) / (-inferrence);
++            Vec2 d_res_d_ev = d_inf_d_ev / (-inferrence);
+ 
+diff --git a/library/src/event_gp/se2_frontend.cpp b/library/src/event_gp/se2_frontend.cpp
+index e8b7c97..c8504c7 100644
+--- a/library/src/event_gp/se2_frontend.cpp
++++ b/library/src/event_gp/se2_frontend.cpp
+@@ -344,3 +344,3 @@ namespace celib
+         h_opts_.minimizer_progress_to_stdout = false;
+-        h_opts_.num_threads = 14;
++        h_opts_.num_threads = 1;
+ 
+@@ -1377,3 +1377,3 @@ namespace celib
+         pb_opts.minimizer_progress_to_stdout = false;
+-        pb_opts.num_threads = 14;
++        pb_opts.num_threads = 1;
+         ceres::Solve(pb_opts, &pb, &summary);
